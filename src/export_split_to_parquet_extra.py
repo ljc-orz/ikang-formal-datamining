@@ -25,7 +25,6 @@ from rich.progress import (
     TimeRemainingColumn,
 )
 
-
 DB_CONFIG = {
     "host": "localhost",
     "port": 3306,
@@ -65,6 +64,8 @@ BASE_SCHEMA_FIELDS = [
     pa.field("image_path_2", pa.string()),
 ]
 
+RAW_VALUE_FIELDS = ["itemresult", "normallowvalue", "normalhighvalue"]
+
 
 @dataclass(frozen=True)
 class ItemMapping:
@@ -92,7 +93,14 @@ def parse_item_mapping(value: str) -> ItemMapping:
     return ItemMapping(table=table, output_field=output_field)
 
 
-def build_parquet_schema(items: Sequence[ItemMapping]) -> pa.Schema:
+def build_parquet_schema(
+    items: Sequence[ItemMapping], label_mode: str = "binary"
+) -> pa.Schema:
+    if label_mode == "raw":
+        return pa.schema(
+            BASE_SCHEMA_FIELDS[:2]
+            + [pa.field(field, pa.float64()) for field in RAW_VALUE_FIELDS]
+        )
     return pa.schema(
         BASE_SCHEMA_FIELDS
         + [pa.field(item.output_field, pa.int8()) for item in items]
@@ -105,27 +113,35 @@ def build_select_sql(
     base_table: str,
     extra_database: str,
     items: Sequence[ItemMapping],
+    label_mode: str = "binary",
 ) -> str:
-    base_columns = [f"base.`{field}`" for field in BASE_FIELDS]
-    extra_columns = []
-    for index, item in enumerate(items):
-        alias = f"extra_{index}"
-        extra_columns.append(
-            "CASE "
-            f"WHEN {alias}.`itemresult` IS NULL "
-            f"OR {alias}.`normallowvalue` IS NULL "
-            f"OR {alias}.`normalhighvalue` IS NULL THEN NULL "
-            f"WHEN {alias}.`itemresult` BETWEEN "
-            f"{alias}.`normallowvalue` AND {alias}.`normalhighvalue` THEN 0 "
-            f"ELSE 1 END AS `{item.output_field}`"
-        )
-    columns = base_columns + extra_columns + ["base.`split`"]
+    if label_mode == "raw":
+        if len(items) != 1:
+            raise ValueError("--label-mode raw 要求恰好一个 --item")
+        columns = ["base.`uid`", "base.`id`"] + [
+            f"extra_0.`{field}`" for field in RAW_VALUE_FIELDS
+        ]
+    else:
+        base_columns = [f"base.`{field}`" for field in BASE_FIELDS]
+        extra_columns = []
+        for index, item in enumerate(items):
+            alias = f"extra_{index}"
+            extra_columns.append(
+                "CASE "
+                f"WHEN {alias}.`itemresult` IS NULL "
+                f"OR {alias}.`normallowvalue` IS NULL "
+                f"OR {alias}.`normalhighvalue` IS NULL THEN NULL "
+                f"WHEN {alias}.`itemresult` BETWEEN "
+                f"{alias}.`normallowvalue` AND {alias}.`normalhighvalue` THEN 0 "
+                f"ELSE 1 END AS `{item.output_field}`"
+            )
+        columns = base_columns + extra_columns + ["base.`split`"]
 
     joins = []
     for index, item in enumerate(items):
         alias = f"extra_{index}"
         joins.append(
-            f"INNER JOIN `{extra_database}`.`{item.table}` AS {alias} "
+            f"LEFT JOIN `{extra_database}`.`{item.table}` AS {alias} "
             f"ON {alias}.`uid` = base.`uid` AND {alias}.`id` = base.`id`"
         )
 
@@ -174,11 +190,12 @@ def export_parquet(
     batch_size: int,
     expected_rows: int,
     connection_factory: Optional[Callable[[], object]] = None,
+    label_mode: str = "binary",
 ) -> int:
     output = Path(output).expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
-    schema = build_parquet_schema(items)
-    sql = build_select_sql(base_database, base_table, extra_database, items)
+    schema = build_parquet_schema(items, label_mode)
+    sql = build_select_sql(base_database, base_table, extra_database, items, label_mode)
 
     temp_handle = tempfile.NamedTemporaryFile(
         prefix=f".{output.name}.",
@@ -199,7 +216,7 @@ def export_parquet(
             temp_path,
             schema,
             compression="zstd",
-            use_dictionary=["usex", "split"],
+            use_dictionary=[field for field in ("usex", "split") if field in schema.names],
             write_statistics=True,
         )
         with Progress(
@@ -280,14 +297,20 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"额外指标表所在数据库（默认：{DEFAULT_EXTRA_DATABASE}）",
     )
     parser.add_argument(
+        "--label-mode",
+        choices=["binary", "raw"],
+        default="binary",
+        help="binary：导出正常/异常标签（默认）；raw：导出单个指标的原始数值和上下限",
+    )
+    parser.add_argument(
         "--item",
         action="append",
         type=parse_item_mapping,
         required=True,
         metavar="TABLE=OUTPUT_FIELD",
         help=(
-            "额外指标表与输出列映射；根据表中的 itemresult、"
-            "normallowvalue、normalhighvalue 生成 0/1/NULL。可重复传入多次"
+            "额外指标表与输出列映射。binary 模式可重复传入；"
+            "raw 模式只能指定一个指标，输出字段名固定。缺少对应记录时为 NULL。"
         ),
     )
     parser.add_argument(
@@ -320,6 +343,8 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--batch-size 必须大于 0")
     if args.expected_rows < 0:
         raise ValueError("--expected-rows 不能小于 0")
+    if args.label_mode == "raw" and len(args.item) != 1:
+        raise ValueError("--label-mode raw 要求恰好一个 --item")
 
     output_fields = [item.output_field for item in args.item]
     duplicate_fields = sorted(
@@ -348,6 +373,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             output=args.output,
             batch_size=args.batch_size,
             expected_rows=args.expected_rows,
+            label_mode=args.label_mode,
         )
         Console().print(f"[bold green]导出完成[/bold green]，共 {exported_rows:,} 行。")
         print_verification(args.output.expanduser().resolve())

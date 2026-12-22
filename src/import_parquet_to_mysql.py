@@ -24,7 +24,6 @@ from rich.progress import (
     TimeRemainingColumn,
 )
 
-
 DB_CONFIG = {
     "host": "localhost",
     "port": 3306,
