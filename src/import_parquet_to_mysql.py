@@ -39,7 +39,7 @@ DB_CONFIG = {
 DEFAULT_BATCH_SIZE = 5_000
 
 
-def _connect_mysql():
+def _connect_mysql(database: str):
     try:
         import pymysql
     except ModuleNotFoundError as exc:
@@ -47,7 +47,7 @@ def _connect_mysql():
             "PyMySQL is not installed. Install it in the ikang environment with: "
             "conda run -n ikang python -m pip install PyMySQL"
         ) from exc
-    return pymysql.connect(**DB_CONFIG)
+    return pymysql.connect(**{**DB_CONFIG, "database": database})
 
 
 def _quote_identifier(value: str) -> str:
@@ -141,11 +141,11 @@ def _insert_sql(table_name: str, column_names: Sequence[str]) -> str:
     )
 
 
-def _table_exists(cursor, table_name: str) -> bool:
+def _table_exists(cursor, database: str, table_name: str) -> bool:
     cursor.execute(
         "SELECT 1 FROM information_schema.tables "
         "WHERE table_schema = %s AND table_name = %s LIMIT 1",
-        (DB_CONFIG["database"], table_name),
+        (database, table_name),
     )
     return cursor.fetchone() is not None
 
@@ -174,7 +174,10 @@ def run_import(
     if_exists: str = "fail",
     batch_size: int = DEFAULT_BATCH_SIZE,
     connection_factory: Optional[Callable[[], object]] = None,
+    database: str = DB_CONFIG["database"],
 ) -> int:
+    if not database.strip():
+        raise ValueError("database cannot be empty")
     parquet_path = Path(parquet_path).resolve()
     if not parquet_path.is_file():
         raise FileNotFoundError(f"Parquet file does not exist: {parquet_path}")
@@ -197,19 +200,18 @@ def run_import(
     console = Console()
     console.print(
         f"准备导入 [cyan]{parquet_path}[/cyan]\n"
-        f"目标：[bold]{DB_CONFIG['database']}.{table_name}[/bold]，"
+        f"目标：[bold]{database}.{table_name}[/bold]，"
         f"共 [bold]{total_rows:,}[/bold] 行。"
     )
 
-    factory = connection_factory or _connect_mysql
-    connection = factory()
+    connection = connection_factory() if connection_factory else _connect_mysql(database)
     cursor = connection.cursor()
     inserted_rows = 0
     try:
-        exists = _table_exists(cursor, table_name)
+        exists = _table_exists(cursor, database, table_name)
         if exists and if_exists == "fail":
             raise FileExistsError(
-                f"MySQL table {DB_CONFIG['database']}.{table_name} already exists; "
+                f"MySQL table {database}.{table_name} already exists; "
                 "use --if-exists append or --if-exists replace"
             )
         if exists and if_exists == "replace":
@@ -248,7 +250,7 @@ def run_import(
 
         console.print(
             f"[bold green]完成[/bold green]：已向 "
-            f"[bold]{DB_CONFIG['database']}.{table_name}[/bold] 写入 "
+            f"[bold]{database}.{table_name}[/bold] 写入 "
             f"[bold]{inserted_rows:,}[/bold] 行。"
         )
         return inserted_rows
@@ -265,6 +267,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="Stream one Parquet file into MySQL with PyMySQL."
     )
     parser.add_argument("--parquet", type=Path, required=True)
+    parser.add_argument(
+        "--database",
+        default=DB_CONFIG["database"],
+        help="target MySQL database (default: %(default)s)",
+    )
     parser.add_argument(
         "--table",
         help="target table name (default: sanitized Parquet filename stem)",
@@ -283,6 +290,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         run_import(
             parquet_path=args.parquet,
+            database=args.database,
             table_name=args.table,
             if_exists=args.if_exists,
             batch_size=args.batch_size,

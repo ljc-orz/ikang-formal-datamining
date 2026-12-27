@@ -6,7 +6,7 @@
 --   SET @target_table = 'lab_item_alt';
 --   SOURCE /path/to/sqls/migrate_itemresult_to_double.sql;
 
-USE `datas_in_progress`;
+-- Use the current session's selected database.
 
 SET @target_table = COALESCE(@target_table, 'lab_item_tc');
 SET @quoted_target_table = CONCAT(

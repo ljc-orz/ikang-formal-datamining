@@ -12,12 +12,14 @@ ikang-formal-datamining/
 │   ├── export_items.py
 │   ├── export_split_to_parquet_extra.py
 │   ├── filter_parquets_by_ids.py
-│   └── import_parquet_to_mysql.py
+│   ├── import_parquet_to_mysql.py
+│   └── split_lab_items.py
 ├── tests/
 │   ├── test_export_items.py
 │   ├── test_export_split_to_parquet_extra.py
 │   ├── test_filter_parquets_by_ids.py
-│   └── test_import_parquet_to_mysql.py
+│   ├── test_import_parquet_to_mysql.py
+│   └── test_split_lab_items.py
 ├── sqls/
 │   ├── check_itemresult_numeric.sql
 │   ├── check_normal_values_numeric.sql
@@ -98,9 +100,13 @@ DB_CONFIG = {
 ```bash
 conda run --no-capture-output -n ikang python src/import_parquet_to_mysql.py \
   --parquet /DaTa/20231129/zsyk2zhibiao20231128_by_item_filtered/血清镁__2.1.4.81.parquet \
+  --database datas_in_progress \
   --table serum_magnesium \
   --batch-size 5000
 ```
+
+`--database` 指定已存在的目标数据库，默认使用 `datas_in_progress`。第 4 步在 MySQL
+会话中选择同一个库，第 5 步用 `--extra-database` 指定该库。
 
 不指定 `--table` 时，程序从 Parquet 文件名生成表名。程序根据 Arrow schema 自动
 建表，逐批执行参数化 `INSERT`，每批提交一次并显示导入进度。常用类型映射为：
@@ -138,15 +144,17 @@ list、struct、map 等嵌套类型不会被隐式序列化，遇到时直接报
 
 ### 4.1 连接数据库与选择指标表
 
-在终端进入 MySQL CLI：
+连接第 3 步导入时使用的数据库。下例中的 `datas_in_progress` 可替换为实际库名。
 
 ```bash
 mysql --socket=/DaTa/mysql/mysql.sock --user=root -p datas_in_progress
 ```
 
-以下以 `lab_item_tc` 为例。在同一个 MySQL 会话中设置要处理的实际表名：
+已有 MySQL 会话时，可用 `USE 库名;` 切换数据库。执行脚本前用 `SELECT DATABASE()`
+确认当前库与导入库一致。若返回 `NULL`，请先选择数据库。以下以 `lab_item_tc` 为例。
 
 ```sql
+SELECT DATABASE();
 SET @item_table = 'lab_item_tc';
 SELECT @@SESSION.sql_mode;
 ```
@@ -155,7 +163,7 @@ SELECT @@SESSION.sql_mode;
 或 `STRICT_ALL_TABLES`），避免类型转换时非法值被静默截断或替换。迁移期间应暂停
 对该指标表的写入。
 
-六个脚本均使用 `datas_in_progress` 数据库，默认目标是 `lab_item_tc`，并在执行
+六个脚本均使用当前会话选中的数据库，默认目标表是 `lab_item_tc`，并在执行
 结束时将 `@target_table` 清空。因此，下面的命令在每次 `SOURCE` 前都重新执行
 `SET @target_table = @item_table;`，避免后续脚本意外操作默认表。
 如需处理其他指标，只需修改 `@item_table` 为第 3 步实际导入的表名，例如
@@ -362,6 +370,73 @@ raw 模式沿用 `--item TABLE=OUTPUT_FIELD` 参数格式，等号右侧的名�
 仍通过 `(uid, id)` 左连接保留划分主表的全部行，无法匹配的患者三个数值字段均为
 NULL。已经匹配的记录保留各字段的原始数值和 NULL，包括仅部分字段为空的记录。
 导出多个指标的原始数值时，分别指定指标表和输出文件运行即可。
+
+### 5.2 从 datas_900k 独立划分各指标
+
+对第 4 步处理后的每张指标表，`src/split_lab_items.py` 按体检记录
+`(uid,id)` 独立抽样。需要 pandas、NumPy、SciPy 1.9 以上、PyMySQL、Rich 和 PyArrow。
+每个指标通过 `--image-table 库名.表名` 指定双眼路径来源。多个图像表按传入顺序与
+`--item` 一一对应。只提供一个图像表时所有指标共用该表。以下以 ALT 为例。
+
+```bash
+conda run --no-capture-output -n ikang python src/split_lab_items.py \
+  --database datas_900k \
+  --item lab_item_alt=result_alt --image-table ikang.ALT_final \
+  --output-dir /DaTa/ljc_data/lab_splits \
+  --seed 2026
+```
+
+程序先按 `hospid` 检查 `datas.hospital`。缺少医院或经济区时打印医院编号、
+名称和受影响的记录数，跳过该指标。补齐后重新指定失败的指标即可。
+程序分别读取指标表和图像表，将两侧的 CHAR / VARCHAR 键去除首尾空格，
+按字符串 `(uid,id)` 一对一匹配，保留前导零。图像表仅提供双眼路径。
+抽样前检查所有记录，若有缺失，终端显示数量，输出根目录生成
+`result_alt_missing_images.csv`，记录 uid、id、hospid、原因和标签。
+`unmatched` 表示未匹配到图像记录，其他原因标明哪一列路径为空。
+异常样本缺图时停止该指标导出，补齐后重试。正常样本缺图时从其余完整记录中配平。
+
+如需忽略缺图，在上面的命令末尾追加 `--ignore-missing-images`。图像表未匹配到记录、
+任一眼路径为 NULL、空串或纯空格时，程序会在划分前排除该记录，包括异常样本。
+控制台显示缺图总数、异常数、原因分布和剩余行数。缺图 CSV 的 `action` 列中，
+`excluded` 表示已排除，`stopped` 表示因缺图停止了该指标的导出。
+默认模式因缺图停止后，可在原目录加此参数重跑，复用已读取的指标数据。
+一旦生成 `ready.parquet`，切换模式需使用新的输出目录。
+
+每张表独立选择外部医院，三个集合均覆盖东部、中部、西部和东北。
+训练和内部验证使用同一批医院，外部验证医院与它们完全分离。
+
+任一可用界限显示越界时保留为异常（1），两个界限齐全且位于闭区间内时为正常（0），
+其余记录计入无法判定并排除。每个集合无放回抽取与异常等量的正常记录。
+求解器以全局和各区接近 60% / 20% / 20% 为目标，每个指标最多求解 60 秒，
+达到时限时使用已有可行解。若正常记录不足、无法满足约束或默认模式下异常记录缺少图像路径，
+该指标会报错。终端显示各集合实际比例和正负样本数。
+
+每个指标输出到独立目录，例如 `result_alt/binary.parquet` 和
+`result_alt/raw.parquet`。前者采用第 5 步的公共字段、单列 `result_alt` 和 `split`，
+后者采用第 5.1 节的五列原始值。两份文件的体检记录和行序完全一致。
+
+#### 中断后恢复
+
+**修复问题后直接重跑原命令**，保持 `--output-dir` 不变。程序跳过已完成的指标，
+从每个未完成指标最近的完整检查点继续。以 ALT 为例，检查点保存在
+`<输出目录>/.checkpoints/result_alt/`，成功后也会保留。
+
+| 文件 | 已完成的工作 |
+| --- | --- |
+| `lab.parquet` | 读取指标并关联医院经济区 |
+| `ready.parquet` | 匹配图像、检查路径并排除缺图记录 |
+| `quotas.npz` | 求解医院分组和抽样配额 |
+| `selected.parquet` | 完成抽样和划分校验 |
+| `pending/` | 暂存已写好的导出文件，两份都完成后将目录改名为最终指标目录 |
+
+写入中断留下的 `.part` 文件不会被当作完整结果。例如写 `raw.parquet` 时磁盘已满，
+腾出空间后重跑会复用已完成的 `binary.parquet`，只补写原始值文件。
+医院检查失败时，补齐医院后重跑会重新查库。异常记录缺图时，补齐图像表后重跑会
+复用 `lab.parquet` 并重新匹配图像。
+
+`config.json` 记录指标库、指标表、图像表、标签列和随机种子。参数冲突或已有
+同名输出但没有对应检查点时，程序拒绝覆盖。程序不会检测已缓存数据在 MySQL 中的
+后续变化。需要使用更新后的数据或重新划分时，请指定新的 `--output-dir`。
 
 ## 测试
 
